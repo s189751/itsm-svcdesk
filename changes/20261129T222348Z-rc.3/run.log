@@ -1,0 +1,27 @@
+22:23:48 candidate itsmlab.local/lab6-candidate:37b7afb89447, stable ghcr.io/swasik/svcdesk-v2-seeded:2.0.0, strategy canary
+22:23:48 config: SLO window 30d; availability 0.99 (max burn 10); latency 0.99 under 0.14s (max burn 10); min_requests 150; interval 5s; timeout 170s; steps 10 50 % for 60 20 s
+22:23:48 Prometheus http://prometheus:9090; Caddy admin http://edge:2019
+22:23:48 gate: availability threshold 0.1, latency threshold 0.1, 12 bad searches over 20s
+22:23:48 weights now 100 0
+22:23:48 action [closed-loop] set weights 100/0: the stable build serves everything while the candidate boots
+ Container itsmlab6-6a498447-svcdesk-canary-1 Recreate 
+ Container itsmlab6-6a498447-svcdesk-canary-1 Recreated 
+ Container itsmlab6-6a498447-svcdesk-canary-1 Starting 
+ Container itsmlab6-6a498447-svcdesk-canary-1 Started 
+ Container itsmlab6-6a498447-svcdesk-canary-1 Waiting 
+ Container itsmlab6-6a498447-svcdesk-canary-1 Healthy 
+22:23:49 svcdesk-canary runs itsmlab.local/lab6-candidate:37b7afb89447
+22:23:49 action [closed-loop] start svcdesk-canary with the candidate at weight 0
+22:23:58 action [read-only] waited until Prometheus had scraped the canary's /kb/search series: 2 samples in 20 s
+22:23:58 Prometheus: canary target up = 1
+22:23:58 action [read-only] read the canary target's up from Prometheus (1)
+22:23:58 weights now 90 10
+22:23:58 action [closed-loop] set weights 90/10 (step 1 of 2)
+22:24:03 action [read-only] look after 5s at weight 10: 0 canary searches, 0 5xx (0 %), 0 slower than 0.14s (0 %), 0 in the last 15s
+22:24:08 action [read-only] look after 10s at weight 10: 15.143 canary searches, 0 5xx (0 %), 6.6572 slower than 0.14s (43.96222677 %), 15 in the last 15s
+22:24:13 action [read-only] look after 15s at weight 10: 39.286 canary searches, 0 5xx (0 %), 15.0382 slower than 0.14s (38.27877615 %), 43.429 in the last 15s
+22:24:13 action [closed-loop] step 1 failed (latency): latency: 15.0382 of 39.286 canary searches took over 0.14s (38.27877615 %) against a 10 % threshold at weight 10
+22:24:13 weights now 100 0
+22:24:13 action [closed-loop] set weights 100/0 (roll back)
+22:24:13 record: /tmp/itsmlab6-caa1vdv9/run-3-rc.3/record/CHANGE.md
+22:24:13 outcome: rolled-back - latency: 15.0382 of 39.286 canary searches took over 0.14s (38.27877615 %) against a 10 % threshold at weight 10 (25 s)
