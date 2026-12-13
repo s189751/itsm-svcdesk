@@ -8,12 +8,13 @@ lab6_deploy:
     latency: {objective: 0.99, threshold_seconds: 0.14}   # slis.latency.objective, threshold_seconds (<= 1.0)
   gate:                                # R-09: max_burn_rate >= 1, and max_burn_rate x (1 - objective) <= 0.20
     availability: {max_burn_rate: 10}  # a step fails when the canary's 5xx share exceeds 10 x (1 - 0.99) = 10 %
-    latency: {max_burn_rate: 10}       # ... or its share slower than 0.14 s exceeds 10 x (1 - 0.99) = 10 %
+    latency: {max_burn_rate: 5}        # ... or its share slower than 0.14 s exceeds 5 x (1 - 0.99) = 5 %
+                                       # (ITSM-41: the lower latency threshold catches a slowdown sooner)
     min_requests: 150                  # canary searches a step must have seen before it may pass (>= 20)
     interval: 5s                       # how often the gate reads Prometheus (1s to 30s)
   steps:                               # 10 % for 60 s fills 12 five-second buckets; 50 % for 20 s confirms
     - {weight: 10, min_duration: 60s}
     - {weight: 50, min_duration: 20s}
   timeout: 170s                        # the script's own deadline (the runner kills it at 180 s)
-  shadow: null                         # Stretch 1 not taken
+  shadow: {tool: nginx, min_requests: 150}   # Stretch 1 (R-29): the shadow runs before any weighted step
   flag: null                           # Stretch 2 not taken

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# ai-generated: 70% - an assistant drafted the gate loop and the record prose from RELEASE-SPEC.md; the thresholds
-# and the plan are mine, from my Lab 3 slo.md and its measured floor
+# ai-generated: 75% - an assistant drafted the gate loop, the shadow phase and the record prose from RELEASE-SPEC.md;
+# the thresholds and the plan are mine, from my Lab 3 slo.md and its measured floor
 #
 # deploy-skeleton.sh - the plumbing of a Lab 6 deploy.sh, and NO gate.
 #
@@ -410,18 +410,20 @@ log "Prometheus $PROMETHEUS_URL; Caddy admin ${CADDY_ADMIN_URL:-via docker compo
 # =====================================================================================================================
 # The gate
 # =====================================================================================================================
-# Two SLIs, as Lab 3 defines them, with track="canary" added and the window shortened to fit a step (trap 4). A step
+# Two SLIs, as Lab 3 defines them, with track="canary" added and the window shortened to fit a step (trap 4). A phase
 # fails when at least MIN_BAD canary searches are bad and their share is above the burn-rate threshold. It passes
 # only after min_duration, with min_requests canary searches and the canary still receiving searches at the rate its
 # weight predicts - the hang's held searches are never observed, so it is caught as a canary that went quiet, not as
-# an error. No data is never a pass.
+# an error. No data is never a pass. Stretch 1 adds a shadow phase before any user reaches the candidate.
 AVAIL_THRESHOLD=$(calc "$AVAILABILITY_MAX_BURN * (1 - $AVAILABILITY_OBJECTIVE)")
 LAT_THRESHOLD=$(calc "$LATENCY_MAX_BURN * (1 - $LATENCY_OBJECTIVE)")
-MIN_BAD=12                 # bad canary searches before a share may fail a step (RELEASE-SPEC.md section 8)
-DETECT_WINDOW=20s          # failure window: four 5 s scrapes, fits inside the shortest step
+MIN_BAD=12                 # bad canary searches before a share may fail a phase (RELEASE-SPEC.md section 8)
+DETECT_WINDOW=20s          # failure window: four 5 s scrapes, fits inside the shortest phase
 LIVE_WINDOW=15s            # the hang: its searches stop arriving, so this window empties
 TRAFFIC_RPS=40             # the runner's traffic (R-17); itsmlab traffic 6 sends the same
-log "gate: availability threshold $AVAIL_THRESHOLD, latency threshold $LAT_THRESHOLD, $MIN_BAD bad searches over $DETECT_WINDOW"
+SHADOW_MIN_S=25            # shadow: > the 20 s liveness guard; 25 s mirrors about 1,000 searches at 40/s
+SHADOW_MIN_REQUESTS=$(cfg shadow.min_requests)   # R-29: more than the 120 searches a hang may answer
+log "gate: availability threshold $AVAIL_THRESHOLD, latency threshold $LAT_THRESHOLD, $MIN_BAD bad searches over $DETECT_WINDOW; shadow $SHADOW_MIN_REQUESTS searches"
 
 q_count() {
   printf 'sum(increase(http_server_request_duration_seconds_count{job="svcdesk", track="canary", http_route="/kb/search"}[%s]))' "$1"
@@ -455,18 +457,95 @@ one_look() {
 
 rollback() {   # rollback <reason>: weights to the stable build in one call, then the record and exit 3 (R-06, R-15)
   local reason=$1
-  set_weights 100 0 || die "could not set weights 100/0 to roll back"
-  record_action closed-loop "set weights 100/0 (roll back)"
+  set_weights 100 0 0 || die "could not set weights 100/0/0 to roll back"
+  record_action closed-loop "set weights 100/0/0 (roll back: the stable build serves every request)"
   finish rolled-back "$reason"
 }
 
+# gate_phase <label> <canary share of the traffic> <min_s> <min_requests> <stable_w> <canary_w> <shadow_w>
+# One phase: set the weights, read the canary's SLIs every interval, fail the phase on a bad share or on a canary
+# that went quiet, pass it after min_s with min_requests searches. A failed phase rolls back and exits.
+gate_phase() {
+  local label=$1 weight=$2 min_s=$3 min_reqs=$4 stable_w=$5 canary_w=$6 shadow_w=$7
+  local step_start expected15 step_elapsed at verdict reason avail_share slow_share step_total
+  set_weights "$stable_w" "$canary_w" "$shadow_w" \
+    || rollback "could not set weights $stable_w/$canary_w/$shadow_w"
+  record_action closed-loop "set weights $stable_w/$canary_w/$shadow_w ($label)"
+  step_start=$(now_s)
+  expected15=$(calc "$TRAFFIC_RPS * $weight / 100 * 15")   # canary searches the traffic predicts in LIVE_WINDOW
+  verdict=""
+  reason=""
+
+  while :; do
+    if ! check "$(time_left_s) > 10"; then
+      verdict=deadline
+      reason="own deadline: $label could not be verified within ${TIMEOUT_S}s"
+      break
+    fi
+    sleep "$INTERVAL_S"
+    step_elapsed=$(( $(now_s) - step_start ))
+    at=$(( $(now_s) - 1 ))
+    if ! one_look "$at"; then
+      log "Prometheus did not answer; skipping this look"
+      continue
+    fi
+
+    if check "$TOTAL > 0"; then
+      avail_share=$(calc "$FIVE / $TOTAL")
+      slow_share=$(calc "$SLOW / $TOTAL")
+    else
+      avail_share=0
+      slow_share=0
+    fi
+    record_action read-only "look after ${step_elapsed}s in $label ($weight % of the traffic): $TOTAL canary searches, $FIVE 5xx ($(calc "$avail_share * 100") %), $SLOW slower than ${LATENCY_THRESHOLD_S}s ($(calc "$slow_share * 100") %), $TOTAL15 in the last $LIVE_WINDOW"
+
+    if check "$TOTAL > 0" && check "$FIVE >= $MIN_BAD" && check "$avail_share > $AVAIL_THRESHOLD"; then
+      verdict=availability
+      reason="availability: $FIVE of $TOTAL canary searches failed ($(calc "$avail_share * 100") %) against a $(calc "$AVAIL_THRESHOLD * 100") % threshold in $label"
+      break
+    fi
+    if check "$TOTAL > 0" && check "$SLOW >= $MIN_BAD" && check "$slow_share > $LAT_THRESHOLD"; then
+      verdict=latency
+      reason="latency: $SLOW of $TOTAL canary searches took over ${LATENCY_THRESHOLD_S}s ($(calc "$slow_share * 100") %) against a $(calc "$LAT_THRESHOLD * 100") % threshold in $label"
+      break
+    fi
+    # The hang: past its onset its held searches are never observed, so its counters stop growing. A quiet canary
+    # after the first 20 s of a phase is a failed canary, not a healthy one (trap 2).
+    if (( step_elapsed >= 20 )) && check "$TOTAL15 < $(calc "0.4 * $expected15")"; then
+      verdict=no-searches
+      reason="the canary stopped receiving searches: $TOTAL15 in the last $LIVE_WINDOW, about $expected15 expected in $label; its held searches are never observed"
+      break
+    fi
+
+    if (( step_elapsed >= min_s )); then
+      if step_total=$(look "$(q_count "${min_s}s")" "$at"); then
+        if check "$step_total >= $min_reqs" && check "$avail_share <= $AVAIL_THRESHOLD" \
+           && check "$slow_share <= $LAT_THRESHOLD" && check "$TOTAL15 >= $(calc "0.5 * $expected15")"; then
+          verdict=pass
+          reason="$label passed: $step_total canary searches, $(calc "$avail_share * 100") % 5xx, $(calc "$slow_share * 100") % slower than ${LATENCY_THRESHOLD_S}s"
+          break
+        fi
+      else
+        log "Prometheus did not answer the phase-count query; skipping this look"
+      fi
+    fi
+  done
+
+  if [[ $verdict != pass ]]; then
+    record_action closed-loop "$label failed ($verdict): $reason"
+    rollback "$reason"
+  fi
+  LAST_REASON=$reason
+  record_action read-only "$reason"
+}
+
 # The candidate goes in while its weight is 0: nobody sees it yet.
-set_weights 100 0 || die "could not set the initial weights"
-record_action closed-loop "set weights 100/0: the stable build serves everything while the candidate boots"
+set_weights 100 0 0 || die "could not set the initial weights"
+record_action closed-loop "set weights 100/0/0: the stable build serves everything while the candidate boots"
 start_canary "$CANDIDATE" || die "the candidate did not start"
 record_action closed-loop "start svcdesk-canary with the candidate at weight 0"
 
-# One search of our own (R-14) creates the canary's /kb/search series before the step clock starts: the gate's
+# One search of our own (R-14) creates the canary's /kb/search series before the phase clock starts: the gate's
 # first look then has two scrapes behind it, and a canary that goes quiet is told from one that was never scraped.
 stack_curl -fsS --max-time 5 "http://svcdesk-canary:8080/kb/search?q=itsmlab" >/dev/null 2>&1 \
   || log "the smoke search to the canary did not answer (its series is created all the same)"
@@ -488,81 +567,17 @@ else
   record_action read-only "read the canary target's up from Prometheus (no data yet)"
 fi
 
+# Stretch 1: shadow. 0 0 100 sends every user request through nginx to svcdesk-stable and a copy to the canary;
+# the copy's answer is discarded, so a bad candidate is caught before it answers a user (R-29).
 LAST_REASON=""
+gate_phase "shadow" 100 "$SHADOW_MIN_S" "$SHADOW_MIN_REQUESTS" 0 0 100
+
 for idx in "${!STEP_WEIGHTS[@]}"; do
   weight=${STEP_WEIGHTS[idx]}
-  min_s=${STEP_MIN_S[idx]}
-  stable_weight=$(( 100 - weight ))
-  set_weights "$stable_weight" "$weight" || rollback "could not set weights $stable_weight/$weight"
-  record_action closed-loop "set weights $stable_weight/$weight (step $(( idx + 1 )) of ${#STEP_WEIGHTS[@]})"
-  step_start=$(now_s)
-  expected15=$(calc "$TRAFFIC_RPS * $weight / 100 * 15")   # canary searches the traffic predicts in LIVE_WINDOW
-  verdict=""
-  reason=""
-
-  while :; do
-    if ! check "$(time_left_s) > 10"; then
-      verdict=deadline
-      reason="own deadline: the gate could not verify the canary within ${TIMEOUT_S}s at weight $weight"
-      break
-    fi
-    sleep "$INTERVAL_S"
-    step_elapsed=$(( $(now_s) - step_start ))
-    at=$(( $(now_s) - 1 ))
-    if ! one_look "$at"; then
-      log "Prometheus did not answer; skipping this look"
-      continue
-    fi
-
-    if check "$TOTAL > 0"; then
-      avail_share=$(calc "$FIVE / $TOTAL")
-      slow_share=$(calc "$SLOW / $TOTAL")
-    else
-      avail_share=0
-      slow_share=0
-    fi
-    record_action read-only "look after ${step_elapsed}s at weight $weight: $TOTAL canary searches, $FIVE 5xx ($(calc "$avail_share * 100") %), $SLOW slower than ${LATENCY_THRESHOLD_S}s ($(calc "$slow_share * 100") %), $TOTAL15 in the last $LIVE_WINDOW"
-
-    if check "$TOTAL > 0" && check "$FIVE >= $MIN_BAD" && check "$avail_share > $AVAIL_THRESHOLD"; then
-      verdict=availability
-      reason="availability: $FIVE of $TOTAL canary searches failed ($(calc "$avail_share * 100") %) against a $(calc "$AVAIL_THRESHOLD * 100") % threshold at weight $weight"
-      break
-    fi
-    if check "$TOTAL > 0" && check "$SLOW >= $MIN_BAD" && check "$slow_share > $LAT_THRESHOLD"; then
-      verdict=latency
-      reason="latency: $SLOW of $TOTAL canary searches took over ${LATENCY_THRESHOLD_S}s ($(calc "$slow_share * 100") %) against a $(calc "$LAT_THRESHOLD * 100") % threshold at weight $weight"
-      break
-    fi
-    # The hang: past its onset its held searches are never observed, so its counters stop growing. A quiet canary
-    # after the first 20 s of a step is a failed canary, not a healthy one (trap 2).
-    if (( step_elapsed >= 20 )) && check "$TOTAL15 < $(calc "0.4 * $expected15")"; then
-      verdict=no-searches
-      reason="the canary stopped receiving searches: $TOTAL15 in the last $LIVE_WINDOW, about $expected15 expected at weight $weight; its held searches are never observed"
-      break
-    fi
-
-    if (( step_elapsed >= min_s )); then
-      if step_total=$(look "$(q_count "${min_s}s")" "$at"); then
-        if check "$step_total >= $MIN_REQUESTS" && check "$avail_share <= $AVAIL_THRESHOLD" \
-           && check "$slow_share <= $LAT_THRESHOLD" && check "$TOTAL15 >= $(calc "0.5 * $expected15")"; then
-          verdict=pass
-          reason="step passed: $step_total canary searches, $(calc "$avail_share * 100") % 5xx, $(calc "$slow_share * 100") % slower than ${LATENCY_THRESHOLD_S}s"
-          break
-        fi
-      else
-        log "Prometheus did not answer the step-count query; skipping this look"
-      fi
-    fi
-  done
-
-  if [[ $verdict != pass ]]; then
-    record_action closed-loop "step $(( idx + 1 )) failed ($verdict): $reason"
-    rollback "$reason"
-  fi
-  LAST_REASON=$reason
-  record_action read-only "step $(( idx + 1 )) passed at weight $weight: $reason"
+  gate_phase "step $(( idx + 1 )) of ${#STEP_WEIGHTS[@]}" "$weight" "${STEP_MIN_S[idx]}" "$MIN_REQUESTS" \
+    "$(( 100 - weight ))" "$weight" 0
 done
 
-set_weights 0 100 || die "could not set weights 0/100 to promote"
-record_action closed-loop "set weights 0/100 (promote: every step passed)"
+set_weights 0 100 0 || die "could not set weights 0/100/0 to promote"
+record_action closed-loop "set weights 0/100/0 (promote: every step passed)"
 finish promoted "every step passed; last step at weight $weight: $LAST_REASON"
