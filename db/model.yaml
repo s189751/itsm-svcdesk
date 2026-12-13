@@ -1,0 +1,12 @@
+# ai-generated: 5% - an assistant suggested the bucket counts; the keys, buckets and arithmetic are mine
+# The model of DATA-SPEC.md D-08, D-09: the keyspace, each table's buckets, and the three queries.
+lab7_model:
+  keyspace: gh
+  tables:
+    events_by_repo:   {buckets: 4}     # 1,500 events of one repo (D-05) / 4 = 375 per bucket
+    events_by_actor:  {buckets: 32}    # 12,000 events of one actor (D-05) / 32 = 375 per bucket
+    events_by_ticket: {}
+  queries:
+    repo_events:   "SELECT event_id FROM gh.events_by_repo WHERE repo = :repo AND day = :day AND bucket IN :buckets AND created_at >= :from_ts AND created_at < :to_ts"
+    actor_events:  "SELECT event_id FROM gh.events_by_actor WHERE actor = :actor AND day = :day AND bucket IN :buckets AND created_at >= :from_ts AND created_at < :to_ts"
+    ticket_events: "SELECT at, phase FROM gh.events_by_ticket WHERE ticket_id = :ticket_id"
